@@ -143,6 +143,8 @@ pub fn prepare_bind_family_swap(
 struct TableState {
     jobs: usize,
     streams: usize,
+    /// True while a job is currently fetching fresh metadata to prepare a swap.
+    preparing: bool,
     pending: Option<(SourceSchema, Vec<String>)>,
     refused: Option<String>,
     /// No fresh-metadata preparation before this instant (rate limit or retry backoff).
@@ -197,6 +199,34 @@ impl Drop for BusyGuard {
     }
 }
 
+/// Held while a fresh-metadata preparation is in flight for a table.
+/// Clears `preparing` on drop (and clears `next_prepare` if dropped before completing, e.g. on
+/// task cancellation) so a cancelled preparation never locks out retries.
+#[derive(Debug)]
+pub struct PrepareGuard {
+    gate: SchemaSwapGate,
+    table: String,
+    completed: bool,
+}
+
+impl PrepareGuard {
+    /// Mark the preparation outcome as recorded so dropping the guard preserves `next_prepare`.
+    pub fn finish(mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for PrepareGuard {
+    fn drop(&mut self) {
+        self.gate.with(&self.table, |s| {
+            s.preparing = false;
+            if !self.completed {
+                s.next_prepare = None;
+            }
+        });
+    }
+}
+
 impl SchemaSwapGate {
     pub fn new(min_interval: Duration) -> Self {
         Self {
@@ -230,11 +260,47 @@ impl SchemaSwapGate {
         }
     }
 
-    /// True (and the attempt recorded) when `table` was not prepared within the interval and
-    /// no retry backoff is running.
+    /// True while any one-shot job holds a [`BusyGuard`] for `table`.
+    pub fn has_active_jobs(&self, table: &str) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.get(table).is_some_and(|s| s.jobs > 0)
+    }
+
+    /// True when neither a one-shot job nor a stream holds a [`BusyGuard`] for `table`.
+    pub fn is_idle(&self, table: &str) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.get(table).is_none_or(|s| s.jobs == 0 && s.streams == 0)
+    }
+
+    /// True while another job is currently fetching fresh metadata to prepare a swap for `table`.
+    pub fn is_preparing(&self, table: &str) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.get(table).is_some_and(|s| s.preparing)
+    }
+
+    /// Acquire a [`PrepareGuard`] when `table` is not already preparing, was not prepared within
+    /// the interval, and no retry backoff is running.
+    pub fn try_begin_prepare(&self, table: &str, now: Instant) -> Option<PrepareGuard> {
+        let acquired = self.with(table, |s| {
+            if s.preparing || s.next_prepare.is_some_and(|t| now < t) {
+                return false;
+            }
+            s.preparing = true;
+            s.next_prepare = Some(now + self.min_interval);
+            true
+        });
+        acquired.then(|| PrepareGuard {
+            gate: self.clone(),
+            table: table.to_string(),
+            completed: false,
+        })
+    }
+
+    /// True (and the attempt recorded) when `table` is not preparing, was not prepared within
+    /// the interval, and no retry backoff is running.
     pub fn may_prepare(&self, table: &str, now: Instant) -> bool {
         self.with(table, |s| {
-            if s.next_prepare.is_some_and(|t| now < t) {
+            if s.preparing || s.next_prepare.is_some_and(|t| now < t) {
                 return false;
             }
             s.next_prepare = Some(now + self.min_interval);
@@ -428,30 +494,34 @@ pub async fn check_source_change(
     };
     if let Some(changes) = &changes
         && gate.pending(table).is_none()
-        && gate.may_prepare(table, Instant::now())
+        && let Some(prep_guard) = gate.try_begin_prepare(table, Instant::now())
     {
         match probe.fresh_meta().await {
             Err(e) => {
                 let backoff = gate.prepare_failed(table, Instant::now());
+                prep_guard.finish();
                 tracing::warn!(table = %table, error = %e, ?backoff, "reading fresh metadata for a source column type change failed; retrying");
                 return Err(Error::Backend(format!(
                     "{table}: source column type change {changes:?} detected, but reading fresh \
                      metadata failed ({e}); retry the job (next read in {backoff:?})"
                 )));
             }
-            Ok(fresh) => match probe
-                .schema_of(&fresh)
-                .and_then(|f| prepare_bind_family_swap(&registered, &f))
-            {
-                Ok(schema) => {
-                    tracing::warn!(table = %table, changes = ?changes, "source column type change prepared; applies at the next safe point");
-                    gate.set_pending(table, schema, changes.clone());
+            Ok(fresh) => {
+                match probe
+                    .schema_of(&fresh)
+                    .and_then(|f| prepare_bind_family_swap(&registered, &f))
+                {
+                    Ok(schema) => {
+                        tracing::warn!(table = %table, changes = ?changes, "source column type change prepared; applies at the next safe point");
+                        gate.set_pending(table, schema, changes.clone());
+                    }
+                    Err(e) => {
+                        tracing::warn!(table = %table, error = %e, "source column type change refused; the old schema stays");
+                        gate.set_refused(table, e.to_string());
+                    }
                 }
-                Err(e) => {
-                    tracing::warn!(table = %table, error = %e, "source column type change refused; the old schema stays");
-                    gate.set_refused(table, e.to_string());
-                }
-            },
+                prep_guard.finish();
+            }
         }
     }
     if let Some(reason) = gate.refused(table) {
@@ -460,13 +530,19 @@ pub async fn check_source_change(
         )));
     }
     let Some(pending) = gate.pending(table) else {
+        if gate.is_preparing(table) {
+            return Err(Error::Backend(format!(
+                "{table}: source column type change {changes:?} is being prepared by another \
+                 job; retry the job"
+            )));
+        }
         if gate.in_retry_backoff(table) {
             return Err(Error::Backend(format!(
                 "{table}: source column type change {changes:?} detected, but reading fresh \
                  metadata failed earlier; retry the job after backoff"
             )));
         }
-        return Err(Error::InvalidInput(format!(
+        return Err(Error::Backend(format!(
             "{table}: source column type change {changes:?} detected; preparation is rate \
              limited, retry the job later"
         )));
@@ -508,7 +584,7 @@ pub async fn check_source_change(
             )
             .await;
     }
-    Err(Error::InvalidInput(format!(
+    Err(Error::Backend(format!(
         "{table}: source column type change {pending:?} waits for the running job or stream \
          of the table to reach a safe point (waited {:?}); retry the job",
         w.wait
@@ -929,5 +1005,80 @@ mod tests {
             None,
             "already alerted"
         );
+    }
+
+    /// Audit #4 M6: a concurrent job arriving while another job is fetching fresh metadata
+    /// receives a retryable `Error::Backend` (not terminal `Error::InvalidInput`), and once
+    /// preparation finishes the swap applies cleanly.
+    #[tokio::test]
+    async fn concurrent_job_during_schema_preparation_gets_retryable_error() {
+        struct GatedProbe {
+            registered: SourceSchema,
+            now: TableMeta,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            applied: Mutex<u32>,
+        }
+
+        #[async_trait::async_trait]
+        impl SourceChangeProbe for GatedProbe {
+            fn registered(&self) -> Option<SourceSchema> {
+                Some(self.registered.clone())
+            }
+            async fn cached_meta(&self) -> Result<TableMeta> {
+                Ok(self.now.clone())
+            }
+            async fn fresh_meta(&self) -> Result<TableMeta> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(self.now.clone())
+            }
+            fn schema_of(&self, meta: &TableMeta) -> Result<SourceSchema> {
+                Ok(schema(meta))
+            }
+            fn apply(&self, _: SourceSchema) {
+                *self.applied.lock().unwrap() += 1;
+            }
+            async fn alert(&self, _: &str, _: &str) {}
+        }
+
+        let before = lot(OracleColumnType::Varchar2 { byte_len: 20 });
+        let national = lot(OracleColumnType::NVarchar2 { char_len: 20 });
+        let gate = SchemaSwapGate::new(Duration::from_secs(600));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let probe = Arc::new(GatedProbe {
+            registered: schema(&before),
+            now: national,
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            applied: Mutex::new(0),
+        });
+
+        let gate1 = gate.clone();
+        let probe1 = Arc::clone(&probe);
+        let first = tokio::spawn(async move {
+            check_source_change(&gate1, "lot", probe1.as_ref(), &quick()).await
+        });
+
+        // Wait until job 1 is actively inside `fresh_meta()`.
+        entered.notified().await;
+        assert!(gate.is_preparing("lot"));
+
+        // Job 2 arrives concurrently: must get a retryable Backend error, NEVER InvalidInput.
+        let err = check_source_change(&gate, "lot", probe.as_ref(), &quick())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Backend(_)),
+            "expected retryable Backend error during concurrent preparation, got: {err:?}"
+        );
+        assert!(err.to_string().contains("being prepared"), "{err}");
+
+        // Release job 1; preparation completes and applies at the safe point.
+        release.notify_one();
+        first.await.unwrap().unwrap();
+        assert!(!gate.is_preparing("lot"));
+        assert_eq!(*probe.applied.lock().unwrap(), 1);
     }
 }

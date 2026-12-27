@@ -937,7 +937,9 @@ async fn data_init_body(
             assert!(got.contains_key(&0) && got[&5].0.as_deref() == Some("LONG"));
             break;
         }
-        if start.elapsed() > Duration::from_secs(45) {
+        // time_capture sweeps closed 60-second minute buckets (TRUNC(..., 'MI')): starting early
+        // in a minute can require 50-60 s for the active bucket to close and converge.
+        if start.elapsed() > Duration::from_secs(75) {
             let missing: Vec<_> = want
                 .keys()
                 .filter(|k| !got.contains_key(k))

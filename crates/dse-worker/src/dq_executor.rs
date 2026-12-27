@@ -531,11 +531,8 @@ impl DynamicDqExecutor {
 
         let schema_options = tbl.schema_options();
         let ctl_store = ControlStore::new(self.config_repo.raw_store_arc());
-        let ctl = ctl_store.load(table_name).await.ok();
-        let meta_columns = ctl
-            .as_ref()
-            .and_then(|c| c.meta_names.clone())
-            .unwrap_or(tbl.meta_columns);
+        let ctl = ctl_store.load(table_name).await?;
+        let meta_columns = ctl.meta_names.clone().unwrap_or(tbl.meta_columns);
 
         let (oracle_slot, client, (ora_dq, connector)) = if let Some(ref loader) = self.loader {
             let slot = loader.acquire_oracle_slot(&active_source_name).await?;
@@ -626,22 +623,9 @@ impl DynamicDqExecutor {
             )));
         }
 
-        let epoch_floor = cp
-            .as_ref()
-            .and_then(|c| c.state.get("epoch").and_then(serde_json::Value::as_u64))
-            .and_then(|e| u32::try_from(e).ok())
-            .and_then(|epoch| ctl.as_ref()?.epochs.get(&epoch).map(|s| s.start_serial));
-        let purge_floor = load_purge_guard(self.config_repo.raw_store(), table_name)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|g| g.log.and_then(|l| l.purged_before_serial));
-        let min_floor = match (epoch_floor, purge_floor) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        let min_floor =
+            resolve_dq_serial_floor(self.config_repo.raw_store(), table_name, cp.as_ref(), &ctl)
+                .await?;
 
         let mut spec = TableDqSpec {
             sync_table_id: None,
@@ -675,10 +659,7 @@ impl DynamicDqExecutor {
             && floor > 1
             && let Ok((_, Some(max_ser))) = ora_dq.cdc_serial_bounds(&spec).await
         {
-            let floor_i64 = i64::try_from(floor).unwrap_or(i64::MAX);
-            if max_ser >= floor_i64 {
-                spec.cdc_window = Some((floor_i64, max_ser));
-            }
+            spec.cdc_window = select_dq_cdc_window(Some(floor), Some(max_ser));
         }
 
         Ok(BuiltSpec {
@@ -690,6 +671,39 @@ impl DynamicDqExecutor {
             key_types,
         })
     }
+}
+
+/// Resolve the inclusive CDC serial floor for DQ in the checkpoint's current epoch, using the
+/// epoch-scoped log purge bound rather than the cross-epoch maximum and propagating store errors.
+async fn resolve_dq_serial_floor(
+    config_store: &dyn dse_core::traits::ConfigStore,
+    table_name: &str,
+    checkpoint: Option<&dse_core::traits::Checkpoint>,
+    ctl: &dse_pipeline::TableControl,
+) -> Result<Option<u64>> {
+    let current_epoch = checkpoint
+        .and_then(|c| c.state.get("epoch").and_then(serde_json::Value::as_u64))
+        .and_then(|e| u32::try_from(e).ok());
+    let epoch_floor =
+        current_epoch.and_then(|epoch| ctl.epochs.get(&epoch).map(|s| s.start_serial));
+    let purge_floor = load_purge_guard(config_store, table_name)
+        .await?
+        .and_then(|g| g.log_serial_bound(current_epoch));
+    Ok(match (epoch_floor, purge_floor) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    })
+}
+
+/// Derive `TableDqSpec.cdc_window` from the resolved epoch-scoped serial floor and the observed
+/// Oracle CDC max serial.
+fn select_dq_cdc_window(min_floor: Option<u64>, max_serial: Option<i64>) -> Option<(i64, i64)> {
+    let floor = min_floor.filter(|&f| f > 1)?;
+    let max_ser = max_serial?;
+    let floor_i64 = i64::try_from(floor).unwrap_or(i64::MAX);
+    (max_ser >= floor_i64).then_some((floor_i64, max_ser))
 }
 
 /// `ConfigStore` key of a table's key reconcile cursor (a progress key: it does not bump the
@@ -1354,5 +1368,108 @@ mod tests {
                 .to_string();
             assert!(err.contains("K"), "{err}");
         }
+    }
+
+    /// Audit #4 M5: after a source switch to a new epoch whose serials start at 1..20, DQ must
+    /// select the new epoch's floor (0) instead of the old epoch's 1,000,000 purge bound, and
+    /// genuine ConfigStore errors must propagate instead of being swallowed.
+    #[tokio::test]
+    async fn dq_serial_floor_is_epoch_scoped_and_propagates_store_errors() {
+        use dse_coord_local::Local;
+        use dse_core::traits::{Checkpoint, ConfigEntry, ConfigStore};
+        use dse_pipeline::TableControl;
+        use dse_pipeline::control::EpochStart;
+        use dse_purge_doris::{DorisPurgeLayer, LayerPurgeBound, record_purge_bound_in_epoch};
+
+        let local = Local::default();
+        record_purge_bound_in_epoch(
+            &local,
+            "mfg__orders",
+            DorisPurgeLayer::Log,
+            LayerPurgeBound {
+                purged_before_serial: Some(1_000_000),
+                ..Default::default()
+            },
+            Some(1),
+        )
+        .await
+        .unwrap();
+
+        let mut ctl = TableControl::default();
+        ctl.epochs.insert(
+            1,
+            EpochStart {
+                source: "src_old".into(),
+                start_serial: 0,
+                op: None,
+            },
+        );
+        ctl.epochs.insert(
+            2,
+            EpochStart {
+                source: "src_new".into(),
+                start_serial: 0,
+                op: None,
+            },
+        );
+
+        // New epoch (epoch 2) has serials 1..20: floor must be 0, NOT 1,000,000.
+        let cp_new_epoch = Checkpoint {
+            table: "mfg__orders".into(),
+            token: 2,
+            state: json!({"epoch": 2, "hw": 20}),
+        };
+        let floor_new = resolve_dq_serial_floor(&local, "mfg__orders", Some(&cp_new_epoch), &ctl)
+            .await
+            .unwrap();
+        assert_eq!(floor_new, Some(0));
+        assert_eq!(select_dq_cdc_window(floor_new, Some(20)), None);
+        // Even later when epoch 2 passes 1,000,010, it must still NOT clamp to 1,000,000.
+        assert_eq!(select_dq_cdc_window(floor_new, Some(1_000_010)), None);
+
+        // Old epoch (epoch 1) still respects its own 1,000,000 purge floor.
+        let cp_old_epoch = Checkpoint {
+            table: "mfg__orders".into(),
+            token: 1,
+            state: json!({"epoch": 1, "hw": 1_000_050}),
+        };
+        let floor_old = resolve_dq_serial_floor(&local, "mfg__orders", Some(&cp_old_epoch), &ctl)
+            .await
+            .unwrap();
+        assert_eq!(floor_old, Some(1_000_000));
+        assert_eq!(
+            select_dq_cdc_window(floor_old, Some(1_000_050)),
+            Some((1_000_000, 1_000_050))
+        );
+
+        // Genuine ConfigStore errors must propagate rather than silently falling back to None.
+        struct FailingConfigStore;
+        #[async_trait]
+        impl ConfigStore for FailingConfigStore {
+            async fn get(&self, _key: &str) -> Result<Option<ConfigEntry>> {
+                Err(Error::Backend("config store unavailable".into()))
+            }
+            async fn put(
+                &self,
+                _key: &str,
+                _expected: Option<u64>,
+                _value: serde_json::Value,
+            ) -> Result<ConfigEntry> {
+                Err(Error::Backend("config store unavailable".into()))
+            }
+            async fn config_version(&self) -> Result<u64> {
+                Err(Error::Backend("config store unavailable".into()))
+            }
+        }
+
+        let err = resolve_dq_serial_floor(
+            &FailingConfigStore,
+            "mfg__orders",
+            Some(&cp_new_epoch),
+            &ctl,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Backend(_)), "{err:?}");
     }
 }
