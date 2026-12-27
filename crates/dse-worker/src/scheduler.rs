@@ -539,15 +539,20 @@ impl LeaderlessScheduler {
                 )
                 .await
             {
-                warn!(
-                    schedule = %entry.item.name,
-                    job_kind = %entry.item.job_kind,
-                    error = %e,
-                    "schedule evaluation failed; skipping schedule for this tick"
-                );
-                report
-                    .failed_schedules
-                    .push((entry.item.name.clone(), e.to_string()));
+                match e {
+                    Error::InvalidInput(_) => {
+                        warn!(
+                            schedule = %entry.item.name,
+                            job_kind = %entry.item.job_kind,
+                            error = %e,
+                            "malformed schedule definition; skipping schedule for this tick"
+                        );
+                        report
+                            .failed_schedules
+                            .push((entry.item.name.clone(), e.to_string()));
+                    }
+                    other => return Err(other),
+                }
             }
         }
 
